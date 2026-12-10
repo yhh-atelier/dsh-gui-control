@@ -1,0 +1,18 @@
+{
+  "meta": {
+    "title": "图形界面操控",
+    "description": "让 agent 看见并操作桌面：截取整屏或单个窗口、聚焦应用、点击、拖拽、滚轮、输入文字与快捷键。agent 操控期间会显示紧贴屏幕边缘的蓝色动态渐变边框和顶部提示条（提示“DeepSeek Harness is using your computer”），若在 cursors 目录放置了自定义 .ani 指针皮肤也会一并切换；按 ESC 可取消并恢复原来的指针。"
+  },
+  "tools": {
+    "gui_screen": "读取屏幕尺寸和鼠标位置",
+    "gui_windows": "列出已打开的窗口",
+    "gui_focus": "聚焦到某个窗口",
+    "gui_screenshot": "截取屏幕",
+    "gui_click": "在指定像素点击",
+    "gui_drag": "拖拽鼠标",
+    "gui_scroll": "滚动滚轮",
+    "gui_type": "输入文字",
+    "gui_key": "发送快捷键",
+    "gui_overlay": "显示或隐藏操控提示浮层"
+  }
+}

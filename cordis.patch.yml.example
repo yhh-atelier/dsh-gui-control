@@ -1,0 +1,18 @@
+# Plugin row template for DeepSeek Harness.
+#
+# DSH applies this file as the bundle patch: it inserts one MCP client entry that
+# spawns `node server.mjs`. The three absolute paths below differ per machine,
+# so run install.ps1 (or install.cmd) once after cloning. The installer writes a
+# filled-in copy named cordis.patch.yml, which is git-ignored.
+- insert:
+    - id: gui-control
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: gui
+        transport: stdio
+        command: '<path to node.exe>'
+        args:
+          - '<absolute path to server.mjs>'
+        cwd: '<absolute path to this folder>'
+        toolCallTimeoutMs: 120000
+        failOnStartupError: true

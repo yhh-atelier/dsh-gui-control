@@ -1,0 +1,18 @@
+{
+  "meta": {
+    "title": "GUI control",
+    "description": "Lets the agent look at the screen and drive it: capture the screen or a window, focus applications, click, drag, scroll, type text and send key combinations. While the agent is in control it shows an animated blue frame hugging the screen edge, a top banner that says the agent is using your computer, and optionally swaps the pointer to custom .ani cursors placed in cursors\\; Escape cancels and restores the pointer."
+  },
+  "tools": {
+    "gui_screen": "Read screen size and mouse position",
+    "gui_windows": "List open windows",
+    "gui_focus": "Focus a window",
+    "gui_screenshot": "Capture the screen",
+    "gui_click": "Click at a pixel",
+    "gui_drag": "Drag the mouse",
+    "gui_scroll": "Scroll the wheel",
+    "gui_type": "Type text",
+    "gui_key": "Send a key combination",
+    "gui_overlay": "Show or hide the in-control indicator"
+  }
+}
