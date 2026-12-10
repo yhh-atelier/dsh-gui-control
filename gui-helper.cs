@@ -96,8 +96,21 @@ static class GuiHelper
     {
         if (i >= a.Length) return fallback;
         int v;
-        return int.TryParse(a[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : fallback;
+        if (int.TryParse(a[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out v)) return v;
+        // Never fall back silently: a typo must not turn into a click at (0,0).
+        throw new Exception("argument " + i + " is not an integer: '" + a[i] + "'");
     }
+
+    static int ReqInt(string[] a, int i, string name)
+    {
+        if (i >= a.Length) throw new Exception(a[0] + " needs " + name);
+        return IntAt(a, i, 0);
+    }
+
+    // Stamped into dwExtraInfo of every input this helper injects, so the overlay
+    // can tell the agent's own Escape (closing a dialog) from the user's.
+    // Keep in sync with Native.AgentInputTag in overlay.cs.
+    static readonly IntPtr AgentTag = new IntPtr(0x44534847);   // "DSHG"
 
     // ---------------------------------------------------------------- entry
     static int Main(string[] argv)
@@ -347,7 +360,7 @@ static class GuiHelper
 
     static string Move(string[] a)
     {
-        int x = IntAt(a, 1, 0), y = IntAt(a, 2, 0);
+        int x = ReqInt(a, 1, "x"), y = ReqInt(a, 2, "y");
         Point p; GetCursorPos(out p);
         int dur = IntAt(a, 3, AutoDuration(p.X, p.Y, x, y));
         GlideTo(x, y, dur);
@@ -357,9 +370,10 @@ static class GuiHelper
 
     static string Click(string[] a)
     {
-        int x = IntAt(a, 1, 0), y = IntAt(a, 2, 0);
+        int x = ReqInt(a, 1, "x"), y = ReqInt(a, 2, "y");
         string button = a.Length > 3 ? a[3] : "left";
         int count = IntAt(a, 4, 1);
+        if (count < 1 || count > 10) throw new Exception("count must be 1-10");
         var b = Buttons(button);
         Point p; GetCursorPos(out p);
         int dur = IntAt(a, 5, AutoDuration(p.X, p.Y, x, y));
@@ -367,9 +381,9 @@ static class GuiHelper
         Thread.Sleep(12);
         for (int i = 0; i < count; i++)
         {
-            mouse_event(b[0], 0, 0, 0, IntPtr.Zero);
+            mouse_event(b[0], 0, 0, 0, AgentTag);
             Thread.Sleep(18);
-            mouse_event(b[1], 0, 0, 0, IntPtr.Zero);
+            mouse_event(b[1], 0, 0, 0, AgentTag);
             if (i + 1 < count) Thread.Sleep(60);
         }
         GetCursorPos(out p);
@@ -378,25 +392,26 @@ static class GuiHelper
 
     static string Drag(string[] a)
     {
-        int x1 = IntAt(a, 1, 0), y1 = IntAt(a, 2, 0), x2 = IntAt(a, 3, 0), y2 = IntAt(a, 4, 0);
+        int x1 = ReqInt(a, 1, "x1"), y1 = ReqInt(a, 2, "y1"), x2 = ReqInt(a, 3, "x2"), y2 = ReqInt(a, 4, "y2");
         string button = a.Length > 5 ? a[5] : "left";
         var b = Buttons(button);
         int dur = IntAt(a, 6, AutoDuration(x1, y1, x2, y2));
         GlideTo(x1, y1, Math.Min(160, dur));
         Thread.Sleep(50);
-        mouse_event(b[0], 0, 0, 0, IntPtr.Zero);
+        mouse_event(b[0], 0, 0, 0, AgentTag);
         Thread.Sleep(50);
         GlideTo(x2, y2, dur);
         Thread.Sleep(60);
-        mouse_event(b[1], 0, 0, 0, IntPtr.Zero);
+        mouse_event(b[1], 0, 0, 0, AgentTag);
         return Ok("\"from\":[" + x1 + "," + y1 + "],\"to\":[" + x2 + "," + y2 + "],\"ms\":" + dur);
     }
 
     static string Scroll(string[] a)
     {
-        int delta = IntAt(a, 1, -120);
-        if (a.Length >= 4) { SetCursorPos(IntAt(a, 2, 0), IntAt(a, 3, 0)); Thread.Sleep(30); }
-        mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta, IntPtr.Zero);
+        int delta = ReqInt(a, 1, "delta");
+        if (a.Length == 3) throw new Exception("scroll needs both x and y, or neither");
+        if (a.Length >= 4) { SetCursorPos(ReqInt(a, 2, "x"), ReqInt(a, 3, "y")); Thread.Sleep(30); }
+        mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta, AgentTag);
         return Ok("\"delta\":" + delta);
     }
 
@@ -405,6 +420,7 @@ static class GuiHelper
         var i = new INPUT { type = INPUT_KEYBOARD };
         i.u.ki.wScan = c;
         i.u.ki.dwFlags = KEYEVENTF_UNICODE | (up ? KEYEVENTF_KEYUP : 0);
+        i.u.ki.dwExtraInfo = AgentTag;
         return i;
     }
 
@@ -413,6 +429,7 @@ static class GuiHelper
         var i = new INPUT { type = INPUT_KEYBOARD };
         i.u.ki.wVk = vk;
         i.u.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+        i.u.ki.dwExtraInfo = AgentTag;
         return i;
     }
 
@@ -453,6 +470,7 @@ static class GuiHelper
         if (a.Length < 2) throw new Exception("key needs a combo");
         string combo = B64(a[1]);
         int repeat = IntAt(a, 2, 1);
+        if (repeat < 1 || repeat > 100) throw new Exception("repeat must be 1-100");
         var vks = new List<ushort>();
         foreach (var raw in combo.Split(new[] { '+' }, StringSplitOptions.RemoveEmptyEntries))
         {
@@ -470,7 +488,7 @@ static class GuiHelper
         var inputs = new List<INPUT>();
         foreach (var vk in vks) inputs.Add(VkInput(vk, false));
         for (int i = vks.Count - 1; i >= 0; i--) inputs.Add(VkInput(vks[i], true));
-        for (int r = 0; r < Math.Max(1, repeat); r++) Send(inputs);
+        for (int r = 0; r < repeat; r++) Send(inputs);
         return Ok("\"combo\":" + J(combo) + ",\"repeat\":" + repeat);
     }
 }

@@ -10,7 +10,7 @@
  * Transport: newline-delimited JSON-RPC 2.0 on stdin/stdout.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, statSync, writeFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
@@ -22,10 +22,15 @@ const OVERLAY = path.join(HERE, "gui-overlay.exe");
 const OVERLAY_DIR = process.env.DSH_OVERLAY_DIR || path.join(os.homedir(), ".dsh", "gui-overlay");
 const OVERLAY_LOCK = path.join(OVERLAY_DIR, "overlay.lock");
 const OVERLAY_TOUCH = path.join(OVERLAY_DIR, "overlay.touch");
+const OVERLAY_ALIVE = path.join(OVERLAY_DIR, "overlay.alive");
 const CANCEL_FLAG = path.join(OVERLAY_DIR, "cancel.flag");
 const AGENT_NAME = "DeepSeek Harness";
 const IDLE_SECONDS = 8;
 const CALL_TIMEOUT_MS = 20000;
+// The overlay rewrites overlay.alive about once a second while it runs.
+const HEARTBEAT_STALE_MS = 5000;
+// A lock younger than this may belong to an overlay that is still starting up.
+const LOCK_GRACE_MS = 3000;
 
 const b64 = (s) => Buffer.from(String(s), "utf8").toString("base64");
 
@@ -127,7 +132,39 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 // ------------------------------------------------------------ overlay session
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const overlayRunning = () => existsSync(OVERLAY_LOCK);
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+}
+
+/**
+ * "running": lock held by a live overlay with a fresh heartbeat.
+ * "starting": lock is too young to judge.
+ * "stale": lock left behind by an overlay that was killed or hung.
+ * "stopped": no lock.
+ */
+function overlayState() {
+  let lockStat;
+  try { lockStat = statSync(OVERLAY_LOCK); } catch { return "stopped"; }
+  let pid = NaN;
+  try { pid = Number.parseInt(readFileSync(OVERLAY_LOCK, "utf8").trim(), 10); } catch { /* racing a write */ }
+  let beatFresh = false;
+  try { beatFresh = Date.now() - statSync(OVERLAY_ALIVE).mtimeMs < HEARTBEAT_STALE_MS; } catch { /* no heartbeat */ }
+  if (pidAlive(pid) && beatFresh) return "running";
+  if (Date.now() - lockStat.mtimeMs < LOCK_GRACE_MS) return "starting";
+  return "stale";
+}
+
+/** True only for a live overlay; a stale lock is cleared so a new one can start. */
+function overlayRunning() {
+  const state = overlayState();
+  if (state === "stale") {
+    try { unlinkSync(OVERLAY_LOCK); } catch { /* already gone */ }
+    try { unlinkSync(OVERLAY_ALIVE); } catch { /* already gone */ }
+    return false;
+  }
+  return state === "running";
+}
 
 function touchOverlay() {
   try { writeFileSync(OVERLAY_TOUCH, new Date().toISOString()); } catch { /* overlay already gone */ }
@@ -193,9 +230,71 @@ function pasteViaClipboard(text) {
   }
 }
 
+// ---------------------------------------------------------------- argument checks
+// Models sometimes send 512.5 or "512" for an integer. Round what is clearly a
+// number and reject everything else, so a bad value can never become a click
+// at (0,0).
+function num(a, key, { required = false, min = -1e6, max = 1e6, def, round = true } = {}) {
+  let v = a[key];
+  if (v === undefined || v === null || v === "") {
+    if (required) throw new Error(`${key} is required`);
+    return def;
+  }
+  if (typeof v === "string" && /^\s*-?\d+(\.\d+)?\s*$/.test(v)) v = Number(v);
+  if (typeof v !== "number" || !Number.isFinite(v)) throw new Error(`${key} must be a number, got ${JSON.stringify(a[key])}`);
+  if (round) v = Math.round(v);
+  else if (!Number.isInteger(v)) throw new Error(`${key} must be an integer, got ${JSON.stringify(a[key])}`);
+  if (v < min || v > max) throw new Error(`${key} must be between ${min} and ${max}, got ${v}`);
+  return v;
+}
+
+const BUTTONS = new Set(["left", "right", "middle"]);
+function button(a) {
+  const b = a.button ?? "left";
+  if (!BUTTONS.has(b)) throw new Error(`button must be left, right or middle, got ${JSON.stringify(b)}`);
+  return b;
+}
+
+// ---------------------------------------------------------------- coordinate spaces
+// Screenshots are usually downscaled (maxw) and window captures start at the
+// window's corner, so pixels read off a PNG are not screen pixels. The last
+// capture is remembered so callers can pass space:"image" and let the server
+// convert.
+let lastShot = null;   // { x, y, w, h, srcW, srcH }
+
+const SPACE_PROP = {
+  type: "string", enum: ["screen", "image"],
+  description: "screen (default): physical screen pixels. image: pixels of the most recent gui_screenshot PNG; the server converts them.",
+};
+
+function space(a) {
+  const s = a.space ?? "screen";
+  if (s !== "screen" && s !== "image") throw new Error(`space must be screen or image, got ${JSON.stringify(s)}`);
+  return s;
+}
+
+/** Read a coordinate pair and return it in physical screen pixels. */
+function point(a, kx, ky, sp, required = true) {
+  const x = num(a, kx, { required });
+  const y = num(a, ky, { required });
+  if (x === undefined && y === undefined) return null;
+  if (x === undefined || y === undefined) throw new Error(`give both ${kx} and ${ky}, or neither`);
+  if (sp === "screen") return [x, y];
+  if (!lastShot) throw new Error("space:image needs a gui_screenshot first");
+  const s = lastShot;
+  if (x < 0 || y < 0 || x >= s.w || y >= s.h) {
+    throw new Error(`(${kx},${ky})=(${x},${y}) is outside the last screenshot (${s.w}x${s.h})`);
+  }
+  // Map to the centre of the source pixels covered by this image pixel.
+  return [
+    s.x + Math.min(s.srcW - 1, Math.floor((x + 0.5) * s.srcW / s.w)),
+    s.y + Math.min(s.srcH - 1, Math.floor((y + 0.5) * s.srcH / s.h)),
+  ];
+}
+
 /** Window selector shared by focus and screenshot: "hwnd <n>" or "title <b64>". */
 function windowSelector(a) {
-  if (a.hwnd !== undefined) return ["hwnd", String(a.hwnd)];
+  if (a.hwnd !== undefined) return ["hwnd", String(num(a, "hwnd", { round: false, min: 1, max: Number.MAX_SAFE_INTEGER }))];
   if (a.title) return ["title", b64(a.title)];
   return [];
 }
@@ -232,7 +331,7 @@ def("gui_focus", "Bring a window to the foreground (restoring it if minimised) s
   return helper(["focus", ...sel]);
 });
 
-def("gui_screenshot", "Save a PNG screenshot and return its absolute path plus the captured rectangle. Read the returned path with the image reader to actually see the screen.", {
+def("gui_screenshot", "Save a PNG screenshot and return its path, the captured screen rectangle and the scale. The PNG is usually downscaled and window captures start at the window corner, so to click something you see in it pass space:\"image\" with the PNG's pixel coordinates (or convert: screen = origin + png * scale).", {
   type: "object",
   properties: {
     out: { type: "string", description: "Absolute path of the PNG to write." },
@@ -242,57 +341,81 @@ def("gui_screenshot", "Save a PNG screenshot and return its absolute path plus t
   },
   required: ["out"], additionalProperties: false,
 }, async (a) => {
-  if (!a.out.toLowerCase().endsWith(".png")) throw new Error("out must end with .png");
-  const maxw = a.maxw === undefined ? 1600 : a.maxw;
+  if (typeof a.out !== "string" || !a.out.toLowerCase().endsWith(".png")) throw new Error("out must end with .png");
+  const maxw = num(a, "maxw", { def: 1600, min: 0, max: 100000 });
   const args = ["screenshot", b64(a.out), ...windowSelector(a)];
   if (maxw > 0) args.push("maxw", String(maxw));
   const r = await helper(args);
+  if ([r.x, r.y, r.w, r.h, r.srcW, r.srcH].every(Number.isFinite) && r.w > 0 && r.h > 0) {
+    lastShot = { x: r.x, y: r.y, w: r.w, h: r.h, srcW: r.srcW, srcH: r.srcH };
+    r.origin = [r.x, r.y];
+    r.scale = Math.round((r.srcW / r.w) * 10000) / 10000;
+    r.coords = r.scale === 1 && r.x === 0 && r.y === 0
+      ? "PNG pixels equal screen pixels"
+      : `PNG pixels are not screen pixels: pass space:"image" to gui_click/gui_drag/gui_scroll, or use screen = origin + png*${r.scale}`;
+  }
   if (existsSync(a.out)) r.bytes = statSync(a.out).size;
   return r;
 });
 
-def("gui_click", "Glide the pointer to a screen pixel and click. Coordinates are physical pixels from gui_screen and gui_screenshot.", {
+def("gui_click", "Glide the pointer to a pixel and click. Use space:\"image\" for coordinates read off the last gui_screenshot PNG; the default is physical screen pixels (gui_screen, gui_windows rects).", {
   type: "object",
   properties: {
-    x: { type: "integer", description: "Screen x in pixels." },
-    y: { type: "integer", description: "Screen y in pixels." },
+    x: { type: "integer", description: "x in pixels of the chosen space." },
+    y: { type: "integer", description: "y in pixels of the chosen space." },
+    space: SPACE_PROP,
     button: { type: "string", enum: ["left", "right", "middle"], description: "left (default), right or middle." },
-    count: { type: "integer", description: "Number of clicks, e.g. 2 for a double click." },
+    count: { type: "integer", description: "Number of clicks (1-10), e.g. 2 for a double click." },
   },
   required: ["x", "y"], additionalProperties: false,
-}, async (a) => helper(["click", String(a.x), String(a.y), a.button || "left", String(a.count ?? 1)]));
+}, async (a) => {
+  const [x, y] = point(a, "x", "y", space(a));
+  const count = num(a, "count", { def: 1, min: 1, max: 10 });
+  const r = await helper(["click", String(x), String(y), button(a), String(count)]);
+  return a.space === "image" ? { ...r, from: [num(a, "x"), num(a, "y")], space: "image" } : r;
+});
 
-def("gui_drag", "Press at one pixel, glide to another and release. For sliders, drag-and-drop, selection rectangles, faders and clips.", {
+def("gui_drag", "Press at one pixel, glide to another and release. For sliders, drag-and-drop, selection rectangles, faders and clips. Use space:\"image\" for coordinates read off the last gui_screenshot PNG.", {
   type: "object",
   properties: {
-    x1: { type: "integer", description: "Start screen x." },
-    y1: { type: "integer", description: "Start screen y." },
-    x2: { type: "integer", description: "End screen x." },
-    y2: { type: "integer", description: "End screen y." },
+    x1: { type: "integer", description: "Start x." },
+    y1: { type: "integer", description: "Start y." },
+    x2: { type: "integer", description: "End x." },
+    y2: { type: "integer", description: "End y." },
+    space: SPACE_PROP,
     button: { type: "string", enum: ["left", "right", "middle"], description: "left (default), right or middle." },
   },
   required: ["x1", "y1", "x2", "y2"], additionalProperties: false,
-}, async (a) => helper(["drag", String(a.x1), String(a.y1), String(a.x2), String(a.y2), a.button || "left"]));
+}, async (a) => {
+  const sp = space(a);
+  const [x1, y1] = point(a, "x1", "y1", sp);
+  const [x2, y2] = point(a, "x2", "y2", sp);
+  return helper(["drag", String(x1), String(y1), String(x2), String(y2), button(a)]);
+});
 
 def("gui_scroll", "Turn the mouse wheel, optionally placing the pointer first. One notch is 120; negative scrolls down.", {
   type: "object",
   properties: {
     delta: { type: "integer", description: "Wheel delta; one notch is 120, negative scrolls down." },
-    x: { type: "integer", description: "Screen x to place the pointer at first." },
-    y: { type: "integer", description: "Screen y to place the pointer at first." },
+    x: { type: "integer", description: "x to place the pointer at first (give y too)." },
+    y: { type: "integer", description: "y to place the pointer at first (give x too)." },
+    space: SPACE_PROP,
   },
   required: ["delta"], additionalProperties: false,
 }, async (a) => {
+  const delta = num(a, "delta", { required: true, min: -120 * 50, max: 120 * 50 });
+  if (delta === 0) throw new Error("delta must not be 0");
+  const at = point(a, "x", "y", space(a), false);
   // One wheel event is clamped to a single notch by most applications, so a
   // large delta has to be delivered as several separate events.
-  const notches = Math.max(1, Math.round(Math.abs(a.delta) / 120));
-  const step = a.delta < 0 ? -120 : 120;
+  const notches = Math.max(1, Math.round(Math.abs(delta) / 120));
+  const step = delta < 0 ? -120 : 120;
   for (let i = 0; i < notches; i++) {
     const args = ["scroll", String(step)];
-    if (i === 0 && a.x !== undefined && a.y !== undefined) args.push(String(a.x), String(a.y));
+    if (i === 0 && at) args.push(String(at[0]), String(at[1]));
     await helper(args);
   }
-  return { ok: true, delta: a.delta, notches };
+  return at ? { ok: true, delta, notches, at } : { ok: true, delta, notches };
 });
 
 def("gui_type", "Type text into the focused window; focus it first with gui_focus. Plain ASCII is sent as keystrokes, anything else is pasted through the clipboard because an input method corrupts non-ASCII keystrokes.", {
@@ -307,8 +430,9 @@ def("gui_type", "Type text into the focused window; focus it first with gui_focu
   },
   required: ["text"], additionalProperties: false,
 }, async (a) => {
-  if (!a.text) throw new Error("text is empty");
+  if (typeof a.text !== "string" || !a.text) throw new Error("text is empty");
   const mode = a.method || "auto";
+  if (!["auto", "keys", "clipboard"].includes(mode)) throw new Error(`method must be auto, keys or clipboard, got ${JSON.stringify(mode)}`);
   const asciiOnly = /^[\x20-\x7e]*$/.test(a.text);
   if (mode === "clipboard" || (mode === "auto" && !asciiOnly)) {
     return { ...(await pasteViaClipboard(a.text)), length: a.text.length };
@@ -320,10 +444,14 @@ def("gui_key", "Press a key combination in the focused window, such as ctrl+s, a
   type: "object",
   properties: {
     combo: { type: "string", description: "Keys joined with +, for example ctrl+s." },
-    repeat: { type: "integer", description: "How many times to press the combination." },
+    repeat: { type: "integer", description: "How many times to press the combination (1-100)." },
   },
   required: ["combo"], additionalProperties: false,
-}, async (a) => helper(["key", b64(a.combo), String(a.repeat ?? 1)]));
+}, async (a) => {
+  if (typeof a.combo !== "string" || !a.combo.trim()) throw new Error("combo is empty");
+  const repeat = num(a, "repeat", { def: 1, min: 1, max: 100 });
+  return helper(["key", b64(a.combo), String(repeat)]);
+});
 
 def("gui_overlay", "Show or hide the desktop indicator that tells the user an agent is driving their computer (animated blue frame, banner with a cancel hint). It appears automatically on the first input action; use this tool only to check or change it explicitly. After the user presses ESC, input tools refuse to run until the user is asked.", {
   type: "object",
@@ -380,11 +508,13 @@ async function handleRequest(req) {
     return reply({
       protocolVersion: negotiateProtocol(params?.protocolVersion),
       capabilities: { tools: { listChanged: false } },
-      serverInfo: { name: "dsh-gui", version: "1.3.0" },
+      serverInfo: { name: "dsh-gui", version: "1.4.0" },
       instructions:
         "Control the Windows desktop. Typical loop: gui_windows (or gui_focus) to pick a target, " +
         "gui_screenshot to look at it, then gui_click / gui_drag / gui_type / gui_key, then " +
-        "gui_screenshot again to check the result. Coordinates are physical screen pixels.",
+        "gui_screenshot again to check the result. Coordinates default to physical screen pixels; " +
+        "screenshots are usually downscaled, so when clicking something seen in the last screenshot " +
+        "pass space:\"image\" with the PNG's pixel coordinates.",
     });
   }
   if (method === "tools/list") {

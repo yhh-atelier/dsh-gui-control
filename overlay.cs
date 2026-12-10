@@ -37,6 +37,9 @@ static class Native
     public const int WM_KEYDOWN = 0x0100;
     public const int WM_SYSKEYDOWN = 0x0104;
     public const int VK_ESCAPE = 0x1B;
+    // dwExtraInfo stamped by gui-helper.exe on everything it injects; must match
+    // GuiHelper.AgentTag. An Escape carrying it is the agent's, not the user's.
+    public static readonly IntPtr AgentInputTag = new IntPtr(0x44534847);   // "DSHG"
 
     public const uint SPI_SETCURSORS = 0x0057;
     public const uint SPIF_SENDCHANGE = 0x02;
@@ -176,13 +179,14 @@ sealed class OverlayContext : ApplicationContext
     readonly Layered banner = new Layered();
 
     readonly string stateDir;
-    readonly string touchFile, lockFile, cancelFile, cursorFlag;
+    readonly string touchFile, lockFile, cancelFile, cursorFlag, aliveFile;
     readonly int idleSeconds;
     readonly string agentName;
     readonly bool changeCursor;
     IntPtr hook = IntPtr.Zero;
     Native.HookProc hookProc;   // keep alive
     DateTime started = DateTime.UtcNow;
+    DateTime lastBeat = DateTime.MinValue;
     volatile bool cancelRequested;
     bool cleanedUp;
 
@@ -198,12 +202,15 @@ sealed class OverlayContext : ApplicationContext
         lockFile = Path.Combine(stateDir, "overlay.lock");
         cancelFile = Path.Combine(stateDir, "cancel.flag");
         cursorFlag = Path.Combine(stateDir, "cursor.changed");
+        aliveFile = Path.Combine(stateDir, "overlay.alive");
 
         screenW = Native.GetSystemMetrics(0);
         screenH = Native.GetSystemMetrics(1);
 
         try { File.Delete(cancelFile); } catch { }
         File.WriteAllText(touchFile, DateTime.UtcNow.ToString("o"));
+        // Heartbeat before lock: whoever sees the lock can rely on the heartbeat.
+        Heartbeat();
         File.WriteAllText(lockFile, System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
 
         if (changeCursor) ApplyCursor();
@@ -225,13 +232,21 @@ sealed class OverlayContext : ApplicationContext
         if (nCode >= 0 && (wParam.ToInt32() == Native.WM_KEYDOWN || wParam.ToInt32() == Native.WM_SYSKEYDOWN))
         {
             var info = (Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.KBDLLHOOKSTRUCT));
-            if (info.vkCode == Native.VK_ESCAPE)
+            // The agent pressing Escape itself (gui_key esc) must not cancel the agent.
+            if (info.vkCode == Native.VK_ESCAPE && info.dwExtraInfo != Native.AgentInputTag)
             {
                 try { File.WriteAllText(cancelFile, DateTime.UtcNow.ToString("o")); } catch { }
                 cancelRequested = true;
             }
         }
         return Native.CallNextHookEx(hook, nCode, wParam, lParam);   // never swallow the key
+    }
+
+    /// Liveness signal for server.mjs: a lock without a fresh heartbeat is stale.
+    void Heartbeat()
+    {
+        lastBeat = DateTime.UtcNow;
+        try { File.WriteAllText(aliveFile, System.Diagnostics.Process.GetCurrentProcess().Id.ToString()); } catch { }
     }
 
     void BeginExit()
@@ -435,6 +450,7 @@ sealed class OverlayContext : ApplicationContext
         catch { }
         if (!stop && (DateTime.UtcNow - started).TotalMinutes > 30) stop = true;
         if (stop) { BeginExit(); return; }
+        if ((DateTime.UtcNow - lastBeat).TotalMilliseconds >= 1000) Heartbeat();
 
         phase += 0.006f; if (phase > 1f) phase -= 1f;
         dotPhase += 0.09f;
@@ -456,6 +472,7 @@ sealed class OverlayContext : ApplicationContext
         RestoreCursor();
         try { if (File.Exists(lockFile)) File.Delete(lockFile); } catch { }
         try { if (File.Exists(touchFile)) File.Delete(touchFile); } catch { }
+        try { if (File.Exists(aliveFile)) File.Delete(aliveFile); } catch { }
         foreach (var w in new[] { topStrip, bottomStrip, leftStrip, rightStrip, banner })
         {
             try { w.Hide(); w.DestroyHandle(); } catch { }
@@ -483,12 +500,13 @@ static class Program
         string lockFile = Path.Combine(dir, "overlay.lock");
         string cancelFile = Path.Combine(dir, "cancel.flag");
         string cursorFlag = Path.Combine(dir, "cursor.changed");
+        string aliveFile = Path.Combine(dir, "overlay.alive");
 
         if (cmd == "restore")
         {
             // safety path: put the user's pointer scheme back and clear stale state
             Native.SystemParametersInfo(Native.SPI_SETCURSORS, 0, IntPtr.Zero, Native.SPIF_SENDCHANGE);
-            foreach (var f in new[] { lockFile, Path.Combine(dir, "overlay.touch"), cancelFile, cursorFlag })
+            foreach (var f in new[] { lockFile, Path.Combine(dir, "overlay.touch"), cancelFile, cursorFlag, aliveFile })
             {
                 try { if (File.Exists(f)) File.Delete(f); } catch { }
             }
@@ -498,6 +516,8 @@ static class Program
         if (cmd == "status")
         {
             bool running = File.Exists(lockFile);
+            // A lock without a fresh heartbeat was left by a killed overlay.
+            try { running = running && (DateTime.UtcNow - File.GetLastWriteTimeUtc(aliveFile)).TotalSeconds < 5; } catch { running = false; }
             string pidText = "";
             try { if (running) pidText = File.ReadAllText(lockFile).Trim(); } catch { }
             bool cancelled = File.Exists(cancelFile);
@@ -524,6 +544,13 @@ static class Program
             return 2;
         }
 
+        // One overlay per state directory. The OS releases the mutex when the
+        // owner dies, so a killed overlay never blocks a new one; a second
+        // launch while one is alive just exits and lets the live one carry on.
+        bool firstInstance;
+        var single = new System.Threading.Mutex(true, "Local\\dsh-gui-overlay-" + Fnv1a(Path.GetFullPath(dir).ToLowerInvariant()), out firstInstance);
+        if (!firstInstance) return 0;
+
         // A previous run that was killed leaves its lock and possibly a swapped
         // pointer behind; clear that state before drawing a new session.
         if (File.Exists(cursorFlag))
@@ -538,6 +565,14 @@ static class Program
         Native.FreeConsole();
 
         Application.Run(new OverlayContext(dir, idle, agent, cursor));
+        GC.KeepAlive(single);
         return 0;
+    }
+
+    static string Fnv1a(string s)
+    {
+        uint h = 2166136261;
+        foreach (char c in s) { h ^= c; h *= 16777619; }
+        return h.ToString("x8");
     }
 }

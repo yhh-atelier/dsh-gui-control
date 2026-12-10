@@ -20,8 +20,8 @@ built-in .NET Framework 4.x compiler: **no npm install, no network access, no th
 | `gui_screen` | Primary screen size and current pointer position. |
 | `gui_windows` | List top-level windows (hwnd, title, class, process, screen rect); optional substring filter. |
 | `gui_focus` | Bring a window to the foreground, restoring it if minimised. |
-| `gui_screenshot` | Capture the screen or a single window to a PNG; `maxw` downscales to save tokens. |
-| `gui_click` | Glide the pointer to a pixel and click (`left` / `right` / `middle`, single or double). |
+| `gui_screenshot` | Capture the screen or a single window to a PNG; `maxw` downscales to save tokens. Returns `origin` and `scale` for mapping PNG pixels to the screen. |
+| `gui_click` | Glide the pointer to a pixel and click (`left` / `right` / `middle`, 1–10 clicks). Accepts `space: "image"`. |
 | `gui_drag` | Press, glide, release — for sliders, drag-and-drop, selection rectangles, and clips. |
 | `gui_scroll` | Turn the wheel, optionally placing the pointer first. |
 | `gui_type` | Type text into the focused window; plain single-line ASCII as keystrokes, everything else via clipboard. |
@@ -41,7 +41,11 @@ Design details:
 - **Non-blocking indicator.** The overlay uses layered, click-through windows, so it never
   steals focus or swallows clicks.
 - **Interruptible.** ESC is observed globally without consuming the key; pressing it stops
-  further GUI tool calls and restores the original pointer.
+  further GUI tool calls and restores the original pointer. Escape keys sent by the agent itself
+  (for example `gui_key esc` to close a dialog) are tagged and do not cancel the session.
+- **Strict arguments.** Coordinates such as `512.5` or `"512"` are rounded; anything that is not
+  a number is rejected instead of silently becoming `0`, so a bad value can never click the
+  screen corner. `count` is limited to 1–10 and `repeat` to 1–100.
 
 ## Requirements
 
@@ -88,7 +92,7 @@ built-in `csc.exe`.
 
 ### Option B: Pre-built GitHub Release
 
-Download `DSH-GUI-Control-1.3.0-win-x64.zip` from **Releases**, extract it to a permanent folder,
+Download `DSH-GUI-Control-1.4.0-win-x64.zip` from **Releases**, extract it to a permanent folder,
 and run `install.cmd` (or `install.ps1`) to generate `cordis.patch.yml`, then enable the bundle
 in DSH as shown above.
 
@@ -104,14 +108,29 @@ gui_click / gui_drag / gui_type / gui_key
 gui_screenshot →  verify the result
 ```
 
-All coordinates are **physical screen pixels**, matching what `gui_screen` and
-`gui_screenshot` report.
+### Coordinates
+
+`gui_click`, `gui_drag` and `gui_scroll` take a `space` argument:
+
+- `space: "screen"` (default): physical screen pixels, as reported by `gui_screen` and the
+  `rect` of `gui_windows`.
+- `space: "image"`: pixels of the **most recent** `gui_screenshot` PNG. The server converts them
+  to screen pixels, accounting for downscaling and for window captures that start at the
+  window's corner. Points outside the PNG are rejected.
+
+Screenshots are downscaled to 1600 px wide by default, so on a 2880 × 1800 display one PNG pixel
+is 1.8 screen pixels. Each screenshot result carries `origin` and `scale`
+(`screen = origin + png × scale`) plus a short `coords` hint.
 
 ## Cancelling and idle timeout
 
-- **ESC** immediately removes the indicator, restores the pointer, and makes every later GUI
-  tool return *the user cancelled*. The cancellation is one-shot: the agent must stop and ask
-  the user before doing anything else, and must not silently retry.
+- **ESC** immediately removes the indicator, restores the pointer, and makes the next GUI
+  input tool return *the user cancelled*. The cancellation is one-shot: the agent must stop and
+  ask the user before doing anything else, and must not silently retry.
+- An Escape pressed by the agent through `gui_key` or `gui_type` does not cancel anything.
+- If the overlay process is killed or crashes, its leftover lock is detected (dead PID or a
+  heartbeat older than 5 s) and the next action starts a fresh overlay, so the frame and the
+  ESC kill switch come back on their own. Only one overlay runs per state directory.
 - The indicator hides itself 8 seconds after the last action. The next action re-arms it.
 
 ## Pointer skins (optional)
@@ -130,7 +149,7 @@ afterwards. If `cursors\` has no `.ani` files, the system pointer is left untouc
 
 | Setting | Effect |
 | --- | --- |
-| `DSH_OVERLAY_DIR` | Directory for the overlay lock, heartbeat, and cancel flag. Defaults to `%USERPROFILE%\.dsh\gui-overlay`. |
+| `DSH_OVERLAY_DIR` | Directory for the overlay lock (`overlay.lock`), heartbeat (`overlay.alive`), and cancel flag. Defaults to `%USERPROFILE%\.dsh\gui-overlay`. |
 | `DSH_OVERLAY_DEBUG` | Set to `1` to write first-paint diagnostics into `overlay.log`. |
 | `--idle <seconds>` | Idle time before the indicator hides itself (default `8`). |
 | `--agent <name>` | Agent name shown in the banner. |
@@ -181,6 +200,16 @@ icon.svg                  Bundle icon
 LICENSE                   MIT License
 README.md, README.zh-CN.md
 ```
+
+## Changes in 1.4.0
+
+- New `space: "image"` for `gui_click`, `gui_drag` and `gui_scroll`; screenshots report
+  `origin` and `scale`. Fixes clicks landing in the wrong place on screens wider than 1600 px.
+- The agent's own Escape no longer cancels its session (input from `gui-helper.exe` is tagged).
+- A killed overlay no longer leaves the indicator and ESC kill switch disabled; the overlay
+  writes a heartbeat and is single-instance.
+- Numeric arguments are validated in both `server.mjs` and `gui-helper.exe`; invalid values
+  return an error instead of acting at (0,0).
 
 ## License
 
